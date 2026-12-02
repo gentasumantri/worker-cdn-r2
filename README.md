@@ -28,24 +28,54 @@ Read-only. No writes, no listing, no bucket config access through this Worker.
 
 ### Manual
 
+One codebase serves many apps. Each app keeps one env file per environment (dev, stg, prod) in its own repo, outside
+this Worker's folder:
+
+```
+infra/
+  cdn-dev.env
+  cdn-stg.env
+  worker-cdn-r2/
+```
+
+`infra/cdn-stg.env`:
+
 ```bash
-git clone git@github.com:gentasumantri/worker-cdn-r2.git
-cd worker-cdn-r2
+WORKER_NAME=app-cdn-stg
+R2_BUCKET=<bucket-name>
+PUBLIC_PATH_PREFIX=public
+PUBLIC_CACHE_TTL=86400
+```
+
+Deploy:
+
+```bash
+cd infra/worker-cdn-r2
 npm install
-# Set binding, vars, and secrets in CF dashboard (see Configuration), then:
-npm run deploy
+set -a; . ../cdn-stg.env; set +a; npm run deploy
+```
+
+`cloudflare.config.ts` reads the Worker name, the R2 bucket, and vars from the shell. `WORKER_NAME` defaults to
+`worker-cdn-r2`. Each deploy replaces the binding and vars with the ones in the file: anything missing from the file is
+removed from the Worker, and bindings or vars set in the dashboard are wiped. Secrets survive deploys. The env file
+holds no secrets, so it can be committed.
+
+First deploy of a new Worker with a private route needs the secret up front. Keep this file out of git and delete it
+after:
+
+```bash
+# .secrets.env
+SIGNING_KEY=...
+```
+
+```bash
+set -a; . ../cdn-stg.env; set +a; npm run deploy -- --secrets-file .secrets.env
 ```
 
 ### Auto via Workers Builds
 
-Connect the GitHub repo in **Worker > Settings > Build > Git integration**. To deploy under a custom name (e.g.
-`cdn-dev`), set the **Deploy command**:
-
-```bash
-npx wrangler deploy --name cdn-dev
-```
-
-Binding, vars, and secrets must be set in the dashboard before the first build.
+Connect the GitHub repo in **Worker > Settings > Build > Git integration**. Set the **Deploy command** to
+`npx cf deploy` and add `WORKER_NAME`, `R2_BUCKET`, and the vars as build variables.
 
 ## Configuration
 
@@ -54,45 +84,37 @@ Binding, vars, and secrets must be set in the dashboard before the first build.
 Create a private R2 bucket. Do not enable public access; the Worker is the only path to the bucket.
 
 ```bash
-npx wrangler r2 bucket create <bucket-name>
+npx cf r2 buckets create --name <bucket-name>
 ```
 
 Or via dashboard at **R2 > Create bucket**.
 
 ### 2. R2 binding
 
-Set in **Worker > Settings > Bindings > Add > R2 bucket**:
-
-| Field         | Value              |
-| ------------- | ------------------ |
-| Variable name | `BUCKET`           |
-| R2 bucket     | bucket from step 1 |
-
-Binding name must be `BUCKET` so `env.BUCKET` resolves in `src/index.js`. Bindings set in the dashboard persist across
-deploys because the toml declares none.
-
-Alternative: uncomment the `[[r2_buckets]]` block in `wrangler.toml` and fill in `bucket_name`.
+Set `R2_BUCKET` in the env file to the bucket from step 1. It is bound as `BUCKET`, which `src/index.js` reads. Do not
+add the binding in the dashboard; the next deploy wipes it.
 
 ### 3. Variables and secrets
 
-Set in **Worker > Settings > Variables and Secrets**:
+| Type   | Name                 | Value                                                            |
+| ------ | -------------------- | ---------------------------------------------------------------- |
+| Var    | `PUBLIC_PATH_PREFIX` | optional, see How it works                                       |
+| Var    | `PUBLIC_CACHE_TTL`   | edge cache seconds for public route (e.g. `86400`)               |
+| Secret | `SIGNING_KEY`        | high-entropy string (e.g. `openssl rand -hex 32`) for HMAC token |
 
-| Type     | Name                 | Value                                                            |
-| -------- | -------------------- | ---------------------------------------------------------------- |
-| Variable | `PUBLIC_PATH_PREFIX` | optional, see How it works                                       |
-| Variable | `PUBLIC_CACHE_TTL`   | edge cache seconds for public route (e.g. `86400`)               |
-| Secret   | `SIGNING_KEY`        | high-entropy string (e.g. `openssl rand -hex 32`) for HMAC token |
+Vars go in the env file (see Deployment). Set the secret once with
+`cf workers secrets update SIGNING_KEY --worker <worker-name> --type secret_text` or in **Worker > Settings > Variables
+and Secrets**. It survives deploys.
 
 `SIGNING_KEY` is only used when there is a private route. For full-public mode (`PUBLIC_PATH_PREFIX=*`) it can be
-omitted.
+omitted; otherwise `cf deploy` refuses to deploy until it exists.
 
-Alternative for local dev or non-public deploys: uncomment the `[vars]` block in `wrangler.toml`. The secret always goes
-through `wrangler secret put` or the dashboard. Never in the toml.
+For local dev, put vars and the secret in `.dev.vars` (gitignored).
 
 ### 4. Custom domain
 
-Add via **Worker > Settings > Domains & Routes > Add Custom Domain**. Routes set in the dashboard persist across deploys
-because the toml declares none.
+Add via **Worker > Settings > Domains & Routes > Add Custom Domain**. `cloudflare.config.ts` declares no routes, so the
+domain survives deploys.
 
 ### 5. App-side token signing (private mode)
 
@@ -128,8 +150,8 @@ curl -I "https://cdn.example.com/files/<key>?exp=<unix>&sig=<hex>"  # 200; 403 i
 ## Operations
 
 ```bash
-npm run dev    # local Worker (reads vars from wrangler.toml [vars])
-npm run tail   # tail production logs
+npm run dev                                         # local Worker (reads .dev.vars)
+npx cf observability tail --worker <worker-name>    # tail production logs
 ```
 
 ## Development
